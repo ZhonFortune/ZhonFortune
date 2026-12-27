@@ -199,7 +199,7 @@ function renderSvg(callsByDay, font) {
     activeDays += 1;
     totalTokens += dailyTokens;
   }
-  const grades = ["#d8dee4", "#164e63", "#0e7490", "#0891b2", "#67e8f9"];
+  const grades = ["#d8dee4", "#67e8f9", "#0891b2", "#0e7490", "#164e63"];
   const shade = (hex, factor) =>
     `#${hex
       .slice(1)
