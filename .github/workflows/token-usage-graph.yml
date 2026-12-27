@@ -2,7 +2,7 @@ name: Token Usage Graph
 
 on:
   schedule:
-    - cron: "20 0 * * *"
+    - cron: "5 16 * * *" # 00:05 Beijing time (UTC+8)
   workflow_dispatch:
 
 permissions:
