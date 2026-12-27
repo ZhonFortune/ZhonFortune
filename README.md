@@ -17,5 +17,5 @@
     src="https://raw.githubusercontent.com/ZhonFortune/ZhonFortune/output/github-snake.svg"
   />-->
 
-  <img alt="Token Usage 3D Graph" src="https://raw.githubusercontent.com/ZhonFortune/ZhonFortune/main/token-usgae-3d-temp.svg">
+  <img src="https://raw.githubusercontent.com/ZhonFortune/ZhonFortune/refs/heads/output/tousage/token-usgae-graph.svg" alt="Token Usage Graph">
 </picture>
