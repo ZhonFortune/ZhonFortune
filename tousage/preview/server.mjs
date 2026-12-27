@@ -73,7 +73,6 @@ async function buildPreview(settings, signal) {
   const generate = (directory) => generateUsageGraph({
     directory,
     passphrase,
-    pricingFile: configuredPath(settings, "USAGE_PRICING_FILE"),
     includeRecords: true,
   });
   if (settings.source === "s3") return withS3Usage(settings, generate, signal);
@@ -88,12 +87,12 @@ function publicFailure(error) {
     [/^No daily usage/, "没有找到符合命名规则的使用记录。"],
     [/^Cannot decrypt/, "无法解密或解压使用记录，请确认口令和文件来源。"],
     [/^(Unsupported usage|Invalid usage|Date mismatch|Invalid calls)/, "使用记录格式不正确，请检查文件。"],
-    [/^(Model pricing|JetBrains Mono|Invalid JetBrains Mono)/, "无法加载价格或图表字体，请检查网络。"],
+    [/^(JetBrains Mono|Invalid JetBrains Mono)/, "无法加载图表字体，请检查网络。"],
   ];
   const message = error.code === "ENOENT"
-    ? "找不到本地使用记录目录或价格文件。"
+    ? "找不到本地使用记录目录。"
     : messages.find(([pattern]) => pattern.test(error.message))?.[1]
-      ?? "无法生成预览，请检查记录、模型价格和网络连接。";
+      ?? "无法生成预览，请检查记录和网络连接。";
   return new PreviewError(422, message);
 }
 

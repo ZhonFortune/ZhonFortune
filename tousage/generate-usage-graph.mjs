@@ -7,7 +7,6 @@ import { gunzipSync } from "node:zlib";
 import { withS3Usage } from "./s3-source.mjs";
 import { envelopeFormat, usageFileDate } from "./usage-format.mjs";
 
-const pricingUrl = "https://models.dev/api.json";
 const fontUrl =
   "https://raw.githubusercontent.com/JetBrains/JetBrainsMono/v2.304/fonts/webfonts/JetBrainsMono-Regular.woff2";
 
@@ -77,22 +76,6 @@ function escapeXml(value) {
   });
 }
 
-async function loadPricing(file) {
-  if (file) {
-    const bytes = await readFile(file);
-    return JSON.parse(
-      (file.endsWith(".gz") ? gunzipSync(bytes) : bytes).toString("utf8"),
-    );
-  }
-  const response = await fetch(pricingUrl, {
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!response.ok) {
-    throw new Error(`Model pricing request failed: HTTP ${response.status}`);
-  }
-  return response.json();
-}
-
 async function loadFont() {
   const response = await fetch(fontUrl, {
     signal: AbortSignal.timeout(30_000),
@@ -105,60 +88,6 @@ async function loadFont() {
     throw new Error("Invalid JetBrains Mono WOFF2 file.");
   }
   return font.toString("base64");
-}
-
-function modelPrice(catalog, call) {
-  const model = call.served || call.model;
-  if (typeof model !== "string" || !model) return null;
-  const provider = (call.provider || "").split("~")[0];
-  const separator = model.indexOf("/");
-  const namespace = separator > 0 ? model.slice(0, separator) : null;
-  const bareModel = namespace ? model.slice(separator + 1) : model;
-  const preferred =
-    bareModel.startsWith("claude-") ? "anthropic" :
-    /^(gpt-|o\d)/.test(bareModel) ? "openai" :
-    bareModel.startsWith("gemini-") ? "google" :
-    bareModel.startsWith("deepseek-") ? "deepseek" : null;
-  const validRate = (rate) => Number.isFinite(rate) && rate >= 0;
-  for (const candidate of new Set([provider, call.upstream, namespace, preferred])) {
-    if (!candidate) continue;
-    for (const id of new Set([model, bareModel])) {
-      const cost = catalog[candidate]?.models?.[id]?.cost;
-      if (cost && validRate(cost.input) && validRate(cost.output)) return cost;
-    }
-  }
-  return null;
-}
-
-function priceCall(catalog, call) {
-  const price = modelPrice(catalog, call);
-  if (!price) return null;
-  const input = countTokens(call.in);
-  const output = countTokens(call.out);
-  const cacheRead = countTokens(call.cache_read);
-  const cacheWrite = countTokens(call.cache_write);
-  const cacheWrite1h = Math.min(cacheWrite, countTokens(call.cache_write_1h));
-  const context = input + cacheRead + cacheWrite;
-  const tier = (price.tiers || [])
-    .filter((item) => item.tier?.type === "context" && context > item.tier.size)
-    .sort((left, right) => right.tier.size - left.tier.size)[0];
-  const rates = { ...price, ...tier };
-  if (
-    (cacheRead && !Number.isFinite(rates.cache_read)) ||
-    (cacheWrite > cacheWrite1h && !Number.isFinite(rates.cache_write))
-  ) return null;
-  const write1hRate = rates.cache_write_1h ??
-    (/(^|\/)claude-/.test(call.served || call.model)
-      ? rates.input * 2
-      : rates.cache_write);
-  if (cacheWrite1h && !Number.isFinite(write1hRate)) return null;
-  return (
-    input * rates.input +
-    output * rates.output +
-    cacheRead * (rates.cache_read ?? 0) +
-    (cacheWrite - cacheWrite1h) * (rates.cache_write ?? 0) +
-    cacheWrite1h * (write1hRate ?? 0)
-  ) / 1_000_000;
 }
 
 function compactNumber(value) {
@@ -218,7 +147,7 @@ function renderCube(x, y, faceHeight, grade, dayId, description) {
   </g>`;
 }
 
-function renderSvg(callsByDay, catalog, font) {
+function renderSvg(callsByDay, font) {
   const width = 680;
   const height = 360;
   const cell = 10;
@@ -230,20 +159,23 @@ function renderSvg(callsByDay, catalog, font) {
   const end = new Date(
     Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
   );
-  const start = new Date(end);
-  start.setUTCDate(start.getUTCDate() - 364);
-  const rangeStart = new Date(start);
-  start.setUTCDate(start.getUTCDate() - start.getUTCDay());
-  const weekCount = Math.ceil((end - start + 1) / (7 * 86_400_000));
+  const dayCount = 365;
+  const daysPerWeek = 7;
+  const weekCount = Math.ceil(dayCount / daysPerWeek);
+  const leadingSlots = weekCount * daysPerWeek - dayCount;
+  const rangeStart = new Date(end);
+  rangeStart.setUTCDate(rangeStart.getUTCDate() - (dayCount - 1));
+  const recentStart = new Date(end);
+  recentStart.setUTCDate(recentStart.getUTCDate() - (daysPerWeek - 1));
   const firstDay = rangeStart.toISOString().slice(0, 10);
+  const firstRecentDay = recentStart.toISOString().slice(0, 10);
   const today = end.toISOString().slice(0, 10);
   const tokenMap = new Map();
-  const modelTotals = new Map();
+  const recentModelTokens = new Map();
+  const modelTokens = new Map();
   let maxTokens = 0;
   let activeDays = 0;
   let totalTokens = 0;
-  let totalCost = 0;
-  let pricedCalls = 0;
   for (const [day, calls] of callsByDay) {
     if (day < firstDay || day > today) continue;
     let dailyTokens = 0;
@@ -255,12 +187,10 @@ function renderSvg(callsByDay, catalog, font) {
       const model = call.served || call.model;
       if (typeof model === "string" && model.trim()) {
         dailyModels.set(model, (dailyModels.get(model) ?? 0) + tokens);
-        modelTotals.set(model, (modelTotals.get(model) ?? 0) + tokens);
-      }
-      const cost = priceCall(catalog, call);
-      if (cost !== null) {
-        pricedCalls += 1;
-        totalCost += cost;
+        modelTokens.set(model, (modelTokens.get(model) ?? 0) + tokens);
+        if (day >= firstRecentDay) {
+          recentModelTokens.set(model, (recentModelTokens.get(model) ?? 0) + tokens);
+        }
       }
     }
     if (!dailyTokens) continue;
@@ -300,10 +230,11 @@ function renderSvg(callsByDay, catalog, font) {
   let gridBottom = -Infinity;
 
   for (let week = 0; week < weekCount; week += 1) {
-    for (let weekday = 0; weekday < 7; weekday += 1) {
-      const date = new Date(start);
-      date.setUTCDate(date.getUTCDate() + week * 7 + weekday);
-      if (date > end) continue;
+    for (let row = 0; row < daysPerWeek; row += 1) {
+      const dayOffset = week * daysPerWeek + row - leadingSlots;
+      if (dayOffset < 0) continue;
+      const date = new Date(rangeStart);
+      date.setUTCDate(date.getUTCDate() + dayOffset);
       const day = date.toISOString().slice(0, 10);
       const activity = tokenMap.get(day);
       const tokens = activity?.tokens ?? 0;
@@ -319,8 +250,8 @@ function renderSvg(callsByDay, catalog, font) {
             ),
           )
         : minimumHeight;
-      const cubeX = originX + (week - weekday) * cell;
-      const cubeY = Number((originY + (week + weekday) * diagonal - cubeHeight).toFixed(1));
+      const cubeX = originX + (week - row) * cell;
+      const cubeY = Number((originY + (week + row) * diagonal - cubeHeight).toFixed(1));
       const faceHeight = Number((cubeHeight / scaleY).toFixed(1));
       gridBottom = Math.max(gridBottom, cubeY + faceHeight * scaleY + cubeFaceDrop);
       const dayId = `day-${day}`;
@@ -349,11 +280,14 @@ function renderSvg(callsByDay, catalog, font) {
   }
 
   const statsBaseline = (translateY + gridBottom * scale).toFixed(1);
-  const estimatedAmount = pricedCalls || !totalTokens
-    ? `<text x="652" y="61" class="value" text-anchor="end" font-size="13">$${totalCost.toFixed(2)}</text>`
+  const mostUsed = topModel(recentModelTokens);
+  const mostUsedTokens = recentModelTokens.has(mostUsed) ? modelTokens.get(mostUsed) : 0;
+  const modelUsage = mostUsedTokens
+    ? `${compactNumber(mostUsedTokens)} · ${new Intl.NumberFormat("en-US", {
+        style: "percent",
+        maximumFractionDigits: 2,
+      }).format(mostUsedTokens / totalTokens)}`
     : "";
-  const modelLabelY = 84;
-  const mostUsed = topModel(modelTotals);
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg data-template="3d" width="100%" viewBox="0 0 ${width} ${height}" fill="none" xmlns="http://www.w3.org/2000/svg" role="group" aria-label="3D token contributions graph">
@@ -384,10 +318,13 @@ function renderSvg(callsByDay, catalog, font) {
       <text y="-19" class="label">ACTIVE DAYS</text>
       <text y="0" class="value" font-size="13">${activeDays}</text>
     </g>
-    <text x="652" y="42" class="label" text-anchor="end">ESTIMATED COST</text>
-    ${estimatedAmount}
-    <text x="652" y="${modelLabelY}" class="label" text-anchor="end">TOP MODEL</text>
-    <text x="652" y="${modelLabelY + 16}" class="value" text-anchor="end" font-size="11"><title>${escapeXml(mostUsed)}</title>${modelLabel(mostUsed)}</text>
+    <text x="652" y="42" class="label" text-anchor="end">MOST USED MODEL · LAST 7 DAYS</text>
+    <text x="652" y="58" class="value" text-anchor="end" font-size="11"><title>${escapeXml(mostUsed)}</title>${modelLabel(mostUsed)}</text>
+    ${modelUsage ? `<g text-anchor="end">
+      <title>Model usage and share of the ${dayCount}-day token total</title>
+      <text x="652" y="84" class="label">TOKENS · PERCENT</text>
+      <text x="652" y="100" class="value" font-size="11">${modelUsage}</text>
+    </g>` : ""}
   </g>
   <g class="tooltips" aria-hidden="true" font-family="'JetBrains Mono', monospace" font-size="10">${tooltips}</g>
 </svg>
@@ -397,7 +334,6 @@ function renderSvg(callsByDay, catalog, font) {
 export async function generateUsageGraph({
   directory = process.env.USAGE_DIR?.trim(),
   passphrase = process.env.USAGE_PASSPHRASE,
-  pricingFile = process.env.USAGE_PRICING_FILE,
   includeRecords = false,
 } = {}) {
   if (!passphrase) throw new Error("USAGE_PASSPHRASE must be set.");
@@ -426,8 +362,8 @@ export async function generateUsageGraph({
     if (includeRecords) records.push({ fileName, data: day });
   }
 
-  const [catalog, font] = await Promise.all([loadPricing(pricingFile), loadFont()]);
-  return { svg: renderSvg(callsByDay, catalog, font), fileCount: fileNames.length, records };
+  const font = await loadFont();
+  return { svg: renderSvg(callsByDay, font), fileCount: fileNames.length, records };
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
